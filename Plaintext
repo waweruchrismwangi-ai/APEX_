@@ -1,0 +1,16 @@
+apex-trading-platform/
+├── .env.example              # Template of secrets to paste into Vercel Environment Variables
+├── vercel.json               # Routes /api/* and your secret admin path to Serverless Node
+├── package.json              # Production dependencies
+├── schema.sql                # PostgreSQL schema (run once in Neon / Supabase / Vercel Postgres)
+├── scripts/
+│   └── create-admin.js       # One-time CLI script to create your secret Admin account
+├── api/
+│   └── index.js              # Complete Express Serverless Backend + Admin Auth Gate
+├── admin_portal/             # PRIVATE ADMIN UI (Never publicly accessible without admin session)
+│   ├── admin.html
+│   └── admin.js
+└── public/                   # PUBLIC CUSTOMER UI (Zero admin code or links)
+    ├── index.html
+    ├── style.css
+    └── app.js

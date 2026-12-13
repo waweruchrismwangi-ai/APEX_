@@ -1,0 +1,8 @@
+{
+  "version": 2,
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index.js" },
+    { "source": "/ops-control-9x7k", "destination": "/api/index.js" },
+    { "source": "/ops-control-9x7k/(.*)", "destination": "/api/index.js" }
+  ]
+}
