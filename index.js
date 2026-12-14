@@ -810,13 +810,24 @@ app.patch('/api/v1/admin/settings', requireAdmin, async (req, res) => {
 /* --------------------------------------------------------------------------
    8. PRIVATE ADMIN PORTAL GATE (STEALTH 404 FOR UNAUTHORIZED USERS)
    -------------------------------------------------------------------------- */
-app.get(ADMIN_PATH, requireAdmin, (_req, res) => {
-  res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.html'));
-});
+function sendAdminFile(name, res) {
+  const candidates = [
+    path.join(ROOT_DIR, 'admin_portal', name),
+    path.join(process.cwd(), 'admin_portal', name),
+    path.join(__dirname, 'admin_portal', name),
+    path.join(ROOT_DIR, name),
+    path.join(process.cwd(), name)
+  ];
+  const found = candidates.find(p => fs.existsSync(p));
+  if (!found) {
+    console.error('ADMIN FILE NOT FOUND:', name, candidates);
+    return res.status(500).json({ error: `Admin file "${name}" not found on the server. Put it in a folder named admin_portal at the top of your repo.` });
+  }
+  res.sendFile(found);
+}
 
-app.get(`${ADMIN_PATH}/admin.js`, requireAdmin, (_req, res) => {
-  res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.js'));
-});
+app.get(ADMIN_PATH, requireAdmin, (_req, res) => sendAdminFile('admin.html', res));
+app.get(`${ADMIN_PATH}/admin.js`, requireAdmin, (_req, res) => sendAdminFile('admin.js', res));
 
 // Any unknown /api route returns JSON instead of an HTML page
 app.use('/api/', (_req, res) => res.status(404).json({ error: 'Not found.' }));
