@@ -157,8 +157,14 @@ const PLAN_CATALOG = {
    -------------------------------------------------------------------------- */
 app.set('trust proxy', 1);
 
-app.use(async (_req, _res, next) => {
-  try { await ensureSchema(); next(); } catch (err) { console.error('DB SETUP ERROR:', err.code, err.message); next(err); }
+app.use(async (_req, res, next) => {
+  try { await ensureSchema(); next(); } catch (err) {
+    console.error('DB SETUP ERROR:', err.code, err.message);
+    const hint = err.code === 'ECONNREFUSED' || !(process.env.DATABASE_URL || process.env.POSTGRES_URL)
+      ? 'Database not connected: DATABASE_URL is missing in Vercel.'
+      : `Database error (${err.code || 'unknown'}): ${err.message}`;
+    res.status(503).json({ error: hint });
+  }
 });
 
 app.use(helmet({
@@ -800,6 +806,16 @@ app.get(ADMIN_PATH, requireAdmin, (_req, res) => {
 
 app.get(`${ADMIN_PATH}/admin.js`, requireAdmin, (_req, res) => {
   res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.js'));
+});
+
+// Any unknown /api route returns JSON instead of an HTML page
+app.use('/api/', (_req, res) => res.status(404).json({ error: 'Not found.' }));
+
+// Any unexpected server error returns JSON instead of an HTML page
+app.use((err, _req, res, _next) => {
+  console.error('SERVER ERROR:', err && err.message);
+  if (res.headersSent) return;
+  res.status(err.status || 500).json({ error: 'Internal server error.' });
 });
 
 // Local development fallback (Vercel serves public/ directly via CDN)
