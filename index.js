@@ -66,15 +66,34 @@ app.use(helmet({
   hsts: { maxAge: 31536000, includeSubDomains: true, preload: true }
 }));
 
-const ALLOWED_ORIGIN = process.env.APP_ORIGIN || 'http://localhost:8080';
-app.use(cors({ origin: ALLOWED_ORIGIN, credentials: true }));
+// APP_ORIGIN can hold one or many origins, separated by commas.
+const ALLOWED_ORIGINS = (process.env.APP_ORIGIN || 'http://localhost:8080')
+  .split(',')
+  .map(s => s.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
+// Allow listed origins, plus any request coming from the same host that serves the site
+// (this makes Vercel preview URLs and custom domains work without extra setup).
+function isAllowedOrigin(origin, req) {
+  if (!origin) return true;
+  const clean = origin.replace(/\/+$/, '');
+  if (ALLOWED_ORIGINS.includes(clean)) return true;
+  try {
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+app.use(cors({ origin: ALLOWED_ORIGINS, credentials: true }));
 app.use(express.json({ limit: '32kb' }));
 app.use(cookieParser(process.env.SESSION_SECRET));
 
 app.use('/api/', (req, res, next) => {
   if (['POST', 'PATCH', 'DELETE'].includes(req.method)) {
     const origin = req.headers.origin;
-    if (origin && origin !== ALLOWED_ORIGIN) {
+    if (!isAllowedOrigin(origin, req)) {
       return res.status(403).json({ error: 'Cross-site request blocked.' });
     }
   }
