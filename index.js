@@ -19,6 +19,8 @@ const scryptAsync = promisify(crypto.scrypt);
 
 const app = express();
 const ADMIN_PATH = process.env.ADMIN_ROUTE_PREFIX || '/ops-control-9x7k';
+// The account with this email automatically becomes the admin (on signup or login).
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'mr.nagel.domains@gmail.com').trim().toLowerCase();
 
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL || process.env.POSTGRES_URL,
@@ -312,6 +314,10 @@ app.post('/api/v1/auth/signup', authLimiter, async (req, res) => {
       [username, fullName, email, hash, salt, isAdultConfirmed, marketingOptIn]
     );
     const u = rows[0];
+    if (u.email === ADMIN_EMAIL) {
+      await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [u.id]);
+      u.role = 'admin';
+    }
     setSessionCookie(res, { id: u.id, username: u.username, role: u.role });
     res.status(201).json({ user: u });
   } catch (err) {
@@ -358,6 +364,10 @@ app.post('/api/v1/auth/login', authLimiter, async (req, res) => {
   }
 
   await pool.query('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1', [user.id]);
+  if (user.email === ADMIN_EMAIL && user.role !== 'admin') {
+    await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [user.id]);
+    user.role = 'admin';
+  }
   setSessionCookie(res, { id: user.id, username: user.username, role: user.role });
 
   res.json({
