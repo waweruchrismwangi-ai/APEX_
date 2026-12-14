@@ -151,13 +151,12 @@ function walletStats() {
   return { balance, unconfirmedDeposits, pendingWithdraw, activeBots, botReturns, activeHarvs, harvReturns, openTradesCount, pendingAuthCount };
 }
 
-/* ============================ AUTHENTICATION & EMAIL OTP FLOW ============================ */
-let pending = null, flow = '', timer, lastActivity = Date.now();
+/* ============================ AUTHENTICATION FLOW ============================ */
+let lastActivity = Date.now();
 const validEmail = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 const validUser = u => /^[a-z0-9._]{3,30}$/.test(u) && !/^\.|\.$|\.\./.test(u);
-const maskEmail = e => e.replace(/^(.).*(@.*)$/, '$1••••$2');
 
-const FORMS = ['fLogin', 'fIdent', 'fSignup', 'fVerify', 'fNew'];
+const FORMS = ['fLogin', 'fSignup', 'fNew'];
 function show(id) {
   FORMS.forEach(f => $('#' + f).hidden = f !== id);
   document.querySelectorAll('#login .err').forEach(e => e.textContent = '');
@@ -171,41 +170,12 @@ function show(id) {
   $('#altLink').onclick = () => show(alt[2]);
 }
 
-function cooldown() {
-  let n = 30;
-  const b = $('#resend');
-  clearInterval(timer);
-  const t = () => { b.disabled = n > 0; b.textContent = n > 0 ? `Resend in ${n--}s` : 'Resend'; };
-  t();
-  timer = setInterval(t, 1000);
-}
-
-async function sendCode() {
-  await api('/api/v1/otp/send', { method: 'POST', body: JSON.stringify({ email: pending.email, purpose: flow }) });
-  $('#vt').textContent = flow === 'signup' ? 'Verify your email' : flow === 'reset' ? 'Enter password reset code' : 'Enter login code';
-  $('#to').textContent = `A 6-digit verification code was sent to ${maskEmail(pending.email)}`;
-  show('fVerify');
-  $('#code').value = '';
-  $('#code').focus();
-  cooldown();
-}
-
 async function guard(form, fn) {
   const e = form.querySelector('.err'), b = form.querySelector('.primary');
   e.textContent = '';
   b.disabled = true;
   try { await fn(); } catch (x) { e.textContent = x.message; }
   b.disabled = false;
-}
-
-function openIdent(f) {
-  flow = f;
-  $('#idTitle').textContent = f === 'reset' ? 'Reset your password' : 'Log in with an email code';
-  $('#idSub').textContent = f === 'reset'
-    ? 'Enter your registered email address to receive a password reset OTP.'
-    : 'Enter your registered email address to receive a one-time login OTP.';
-  show('fIdent');
-  $('#iid').value = '';
 }
 
 async function enterApp(redirectTo) {
@@ -874,18 +844,7 @@ async function init() {
     });
   };
 
-  $('#goCode').onclick = () => openIdent('code');
-  $('#goForgot').onclick = () => openIdent('reset');
-
-  $('#fIdent').onsubmit = e => {
-    e.preventDefault();
-    guard($('#fIdent'), async () => {
-      const email = $('#iid').value.trim().toLowerCase();
-      if (!validEmail(email)) throw Error('Enter a valid registered email address.');
-      pending = { email };
-      await sendCode();
-    });
-  };
+  $('#goForgot').onclick = () => show('fNew');
 
   $('#fSignup').onsubmit = e => {
     e.preventDefault();
@@ -902,44 +861,13 @@ async function init() {
         throw Error('Password must be at least 8 characters with uppercase, lowercase, and a number.');
       }
 
-      flow = 'signup';
-      pending = {
-        email,
-        signup: { fullName, username, email, password, isAdultConfirmed: true, marketingOptIn: $('#chkMkt').checked }
-      };
-      await sendCode();
-    });
-  };
-
-  $('#fVerify').onsubmit = e => {
-    e.preventDefault();
-    guard($('#fVerify'), async () => {
-      const res = await api('/api/v1/otp/verify', {
+      await api('/api/v1/auth/signup', {
         method: 'POST',
-        body: JSON.stringify({ email: pending.email, purpose: flow, code: $('#code').value.trim() })
+        body: JSON.stringify({ fullName, username, email, password, isAdultConfirmed: true, marketingOptIn: $('#chkMkt').checked })
       });
-      pending.verifiedToken = res.verifiedToken;
-
-      if (flow === 'signup') {
-        await api('/api/v1/auth/signup', {
-          method: 'POST',
-          body: JSON.stringify({ ...pending.signup, verifiedToken: pending.verifiedToken })
-        });
-        await enterApp('/');
-      } else if (flow === 'code') {
-        const data = await api('/api/v1/auth/otp-login', {
-          method: 'POST',
-          body: JSON.stringify({ email: pending.email, verifiedToken: pending.verifiedToken })
-        });
-        await enterApp(data.redirectTo);
-      } else {
-        show('fNew');
-      }
+      await enterApp('/');
     });
   };
-
-  $('#resend').onclick = () => guard($('#fVerify'), async () => sendCode());
-  $('#back').onclick = () => show(flow === 'signup' ? 'fSignup' : 'fLogin');
 
   $('#fNew').onsubmit = e => {
     e.preventDefault();
@@ -948,9 +876,12 @@ async function init() {
       if (newPassword.length < 8 || !/[A-Z]/.test(newPassword) || !/[a-z]/.test(newPassword) || !/\d/.test(newPassword)) {
         throw Error('Password must be at least 8 characters with uppercase, lowercase, and a number.');
       }
-      const data = await api('/api/v1/auth/reset-password', {
+      const identifier = $('#cpId').value.trim();
+      const currentPassword = $('#cpCur').value;
+      if (!identifier || !currentPassword) throw Error('Enter your email/username and current password.');
+      const data = await api('/api/v1/auth/change-password', {
         method: 'POST',
-        body: JSON.stringify({ email: pending.email, verifiedToken: pending.verifiedToken, newPassword })
+        body: JSON.stringify({ identifier, currentPassword, newPassword })
       });
       await enterApp(data.redirectTo);
     });
