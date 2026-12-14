@@ -1,17 +1,11 @@
 {
   "version": 2,
-  "builds": [
-    { "src": "index.js", "use": "@vercel/node" },
-    { "src": "index.html", "use": "@vercel/static" },
-    { "src": "admin.html", "use": "@vercel/static" },
-    { "src": "style.css", "use": "@vercel/static" },
-    { "src": "app.js", "use": "@vercel/static" },
-    { "src": "admin.js", "use": "@vercel/static" }
-  ],
-  "routes": [
-    { "src": "/api/(.*)", "dest": "/index.js" },
-    { "src": "/ops-control-9x7k(.*)", "dest": "/index.js" },
-    { "handle": "filesystem" },
-    { "src": "/", "dest": "/index.html" }
+  "functions": {
+    "api/index.js": { "includeFiles": "admin_portal/**" }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index.js" },
+    { "source": "/ops-control-9x7k", "destination": "/api/index.js" },
+    { "source": "/ops-control-9x7k/(.*)", "destination": "/api/index.js" }
   ]
 }
