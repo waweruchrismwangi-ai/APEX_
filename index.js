@@ -199,6 +199,7 @@ app.post('/api/v1/auth/signup', authLimiter, async (req, res) => {
     res.status(201).json({ user: u });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'Username or email is already registered.' });
+    console.error('SIGNUP ERROR:', err.code, err.message);
     res.status(500).json({ error: 'Registration failed.' });
   }
 });
