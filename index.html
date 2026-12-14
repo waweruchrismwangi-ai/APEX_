@@ -33,20 +33,12 @@
       <button type="button" class="show" data-show="lpw" aria-label="Toggle password visibility">Show</button>
     </div>
     <button type="submit" class="primary">Log in</button>
-    <div class="or"><span>OR</span></div>
-    <button type="button" id="goCode">Log in with an email one-time code</button>
     <p class="err" role="alert" aria-live="polite"></p>
-    <button type="button" class="lnk" id="goForgot">Forgot password?</button>
-   </form>
-
-   <form id="fIdent" hidden novalidate>
-    <h1 id="idTitle">Account Recovery</h1><p class="mut small" id="idSub"></p>
-    <input id="iid" type="email" placeholder="Registered email address" autocomplete="email" aria-label="Registered email address">
-    <button type="submit" class="primary">Send email verification code</button><p class="err" role="alert" aria-live="polite"></p>
+    <button type="button" class="lnk" id="goForgot">Change password</button>
    </form>
 
    <form id="fSignup" hidden novalidate>
-    <h1>Create your APEX account</h1><p class="mut small">Sign up with your email address for secure OTP verification.</p>
+    <h1>Create your APEX account</h1><p class="mut small">Sign up with your email address and a strong password.</p>
     <input id="email" type="email" placeholder="Email address" autocomplete="email" aria-label="Email address" required>
     <input id="sname" placeholder="Full legal name" autocomplete="name" aria-label="Full legal name" required>
     <input id="suser" placeholder="Username (3–30 chars)" autocomplete="username" autocapitalize="none" aria-label="Username" required>
@@ -66,20 +58,18 @@
     <button type="submit" class="primary">Create Account</button><p class="err" role="alert" aria-live="polite"></p>
    </form>
 
-   <form id="fVerify" hidden novalidate>
-    <h1 id="vt">Verify Email Code</h1><p class="mut small" id="to"></p>
-    <input id="code" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="••••••" aria-label="6-digit email verification code">
-    <button type="submit" class="primary">Verify Email Code</button><p class="err" role="alert" aria-live="polite"></p>
-    <div class="row"><button type="button" id="back">← Back</button><button type="button" id="resend">Resend</button></div>
-   </form>
-
    <form id="fNew" hidden novalidate>
-    <h1>Set a new password</h1><p class="mut small">Choose a strong password (min 8 characters).</p>
+    <h1>Change your password</h1><p class="mut small">Confirm your current password, then choose a new one (min 8 characters).</p>
+    <input id="cpId" placeholder="Email address or username" autocomplete="username" aria-label="Email address or username">
+    <div class="pw">
+      <input id="cpCur" type="password" placeholder="Current password" autocomplete="current-password" aria-label="Current password">
+      <button type="button" class="show" data-show="cpCur" aria-label="Toggle password visibility">Show</button>
+    </div>
     <div class="pw">
       <input id="npw" type="password" placeholder="New password" autocomplete="new-password" aria-label="New password">
       <button type="button" class="show" data-show="npw" aria-label="Toggle password visibility">Show</button>
     </div>
-    <button type="submit" class="primary">Save and log in</button><p class="err" role="alert" aria-live="polite"></p>
+    <button type="submit" class="primary">Change password and log in</button><p class="err" role="alert" aria-live="polite"></p>
    </form>
   </div>
 
