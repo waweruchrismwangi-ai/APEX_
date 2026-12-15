@@ -20,12 +20,133 @@ const scryptAsync = promisify(crypto.scrypt);
 
 const app = express();
 const ADMIN_PATH = process.env.ADMIN_ROUTE_PREFIX || '/ops-control-9x7k';
+// The account with this email automatically becomes the admin when it signs up or logs in.
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'mr.nagel.domains@gmail.com').trim().toLowerCase();
 
 const pool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: process.env.DATABASE_URL || process.env.POSTGRES_URL,
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
   max: 10
 });
+
+// Session secret: uses SESSION_SECRET if you set one, otherwise a private one derived from the database URL.
+const SESSION_SECRET = process.env.SESSION_SECRET ||
+  crypto.createHash('sha256').update('apex-session:' + (process.env.DATABASE_URL || process.env.POSTGRES_URL || '')).digest('hex');
+
+// Creates the database tables automatically on first use (safe to repeat).
+const SCHEMA_SQL = `
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+-- 1. USERS TABLE
+CREATE TABLE IF NOT EXISTS users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  username VARCHAR(30) UNIQUE NOT NULL CHECK (username ~ '^[a-z0-9._]{3,30}$'),
+  full_name VARCHAR(80) NOT NULL,
+  email VARCHAR(255) UNIQUE NOT NULL,
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  role VARCHAR(16) NOT NULL DEFAULT 'consumer' CHECK (role IN ('consumer', 'admin')),
+  password_hash TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  failed_login_attempts INT NOT NULL DEFAULT 0,
+  locked_until TIMESTAMPTZ,
+  wallet_balance_usd NUMERIC(14, 2) NOT NULL DEFAULT 0.00 CHECK (wallet_balance_usd >= 0),
+  is_adult_confirmed BOOLEAN NOT NULL DEFAULT TRUE CHECK (is_adult_confirmed = TRUE),
+  marketing_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. EMAIL OTP CHALLENGES
+CREATE TABLE IF NOT EXISTS otp_challenges (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email VARCHAR(255) NOT NULL,
+  purpose VARCHAR(24) NOT NULL CHECK (purpose IN ('signup', 'login', 'reset')),
+  code_hmac TEXT NOT NULL,
+  attempts INT NOT NULL DEFAULT 0,
+  verified_token TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 3. TRADES TABLE
+CREATE TABLE IF NOT EXISTS trades (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  asset_id VARCHAR(32) NOT NULL,
+  symbol VARCHAR(24) NOT NULL,
+  side VARCHAR(8) NOT NULL CHECK (side IN ('BUY', 'SELL')),
+  stake_usd NUMERIC(14, 2) NOT NULL CHECK (stake_usd >= 1.00),
+  entry_price NUMERIC(18, 6) NOT NULL CHECK (entry_price > 0),
+  close_price NUMERIC(18, 6),
+  pnl_usd NUMERIC(14, 2) DEFAULT 0.00,
+  payout_usd NUMERIC(14, 2) DEFAULT 0.00,
+  status VARCHAR(32) NOT NULL DEFAULT 'Pending Authorization'
+    CHECK (status IN ('Pending Authorization', 'Open', 'Closed', 'Rejected')),
+  authorized_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  authorized_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  closed_at TIMESTAMPTZ
+);
+
+-- 4. BOTS & HARVESTERS (30-Day Maturity Lock)
+CREATE TABLE IF NOT EXISTS yield_positions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  category VARCHAR(16) NOT NULL CHECK (category IN ('bot', 'harvester')),
+  plan_id VARCHAR(32) NOT NULL,
+  plan_name VARCHAR(64) NOT NULL,
+  cost_usd NUMERIC(14, 2) NOT NULL CHECK (cost_usd > 0),
+  return_usd NUMERIC(14, 2) NOT NULL CHECK (return_usd > 0),
+  status VARCHAR(16) NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Completed')),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  matures_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
+  claimed_at TIMESTAMPTZ
+);
+
+-- 5. WALLET LEDGER
+CREATE TABLE IF NOT EXISTS ledger_transactions (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  tx_type VARCHAR(16) NOT NULL CHECK (tx_type IN ('deposit', 'withdraw')),
+  amount_usd NUMERIC(14, 2) NOT NULL CHECK (amount_usd > 0),
+  note TEXT NOT NULL,
+  status VARCHAR(48) NOT NULL
+    CHECK (status IN ('Pending Backend Confirmation', 'Backend Confirmed', 'Pending Admin Review', 'Released by Admin', 'Rejected')),
+  reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6. PLATFORM SETTINGS
+CREATE TABLE IF NOT EXISTS platform_settings (
+  id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  auto_confirm_trades BOOLEAN NOT NULL DEFAULT FALSE,
+  min_deposit_usd NUMERIC(10, 2) NOT NULL DEFAULT 1.00,
+  max_deposit_usd NUMERIC(10, 2) NOT NULL DEFAULT 2500.00,
+  min_withdraw_usd NUMERIC(10, 2) NOT NULL DEFAULT 2.00,
+  withdraw_hold_hours INT NOT NULL DEFAULT 72,
+  maintenance_mode BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO platform_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- 7. IMMUTABLE AUDIT LOGS
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  action VARCHAR(64) NOT NULL,
+  target_type VARCHAR(32) NOT NULL,
+  target_id TEXT NOT NULL,
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ip_address INET,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);`;
+let schemaReady = null;
+function ensureSchema() {
+  if (!schemaReady) schemaReady = pool.query(SCHEMA_SQL).catch(err => { schemaReady = null; throw err; });
+  return schemaReady;
+}
 
 /* --------------------------------------------------------------------------
    1. SERVER-ENFORCED BOT & HARVESTER CATALOG
@@ -75,6 +196,27 @@ async function sendEmailOtp(toEmail, code, purpose) {
    -------------------------------------------------------------------------- */
 app.set('trust proxy', 1);
 
+// Make errors inside async routes reach the error handler instead of hanging until Vercel times out
+const wrapAsync = fn => (typeof fn === 'function' && fn.length < 4)
+  ? (req, res, next) => Promise.resolve().then(() => fn(req, res, next)).catch(next)
+  : fn;
+for (const m of ['get', 'post', 'put', 'patch', 'delete']) {
+  const orig = app[m].bind(app);
+  app[m] = (...args) => (m === 'get' && args.length === 1) ? orig(...args) : orig(...args.map(wrapAsync));
+}
+
+const dbReady = async (_req, res, next) => {
+  try { await ensureSchema(); next(); } catch (err) {
+    console.error('DB SETUP ERROR:', err.code, err.message);
+    const hint = err.code === 'ECONNREFUSED' || !(process.env.DATABASE_URL || process.env.POSTGRES_URL)
+      ? 'Database not connected: DATABASE_URL is missing in Vercel.'
+      : `Database error (${err.code || 'unknown'}): ${err.message}`;
+    res.status(503).json({ error: hint });
+  }
+};
+app.use('/api', dbReady);
+app.use(ADMIN_PATH, dbReady);
+
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
@@ -91,15 +233,29 @@ app.use(helmet({
   hsts: { maxAge: 31536000, includeSubDomains: true, preload: true }
 }));
 
-const ALLOWED_ORIGIN = process.env.APP_ORIGIN || 'http://localhost:8080';
-app.use(cors({ origin: ALLOWED_ORIGIN, credentials: true }));
+// APP_ORIGIN is optional. It can hold several addresses separated by commas.
+const ALLOWED_ORIGINS = (process.env.APP_ORIGIN || 'http://localhost:8080')
+  .split(',').map(x => x.trim().replace(/\/+$/, '')).filter(Boolean);
+
+// A request is allowed if its origin is listed, or if it comes from the same host that serves the site.
+function isAllowedOrigin(origin, req) {
+  if (!origin) return true;
+  const clean = origin.replace(/\/+$/, '');
+  if (ALLOWED_ORIGINS.includes(clean)) return true;
+  try {
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    return new URL(origin).host === host;
+  } catch { return false; }
+}
+
+app.use(cors({ origin: ALLOWED_ORIGINS, credentials: true }));
 app.use(express.json({ limit: '32kb' }));
-app.use(cookieParser(process.env.SESSION_SECRET));
+app.use(cookieParser(SESSION_SECRET));
 
 app.use('/api/', (req, res, next) => {
   if (['POST', 'PATCH', 'DELETE'].includes(req.method)) {
     const origin = req.headers.origin;
-    if (origin && origin !== ALLOWED_ORIGIN) {
+    if (!isAllowedOrigin(origin, req)) {
       return res.status(403).json({ error: 'Cross-site request blocked.' });
     }
   }
@@ -126,13 +282,13 @@ async function verifyPassword(password, salt, expectedHash) {
 }
 
 function signHmac(data) {
-  return crypto.createHmac('sha256', process.env.OTP_HMAC_SECRET).update(data).digest('hex');
+  return crypto.createHmac('sha256', (process.env.OTP_HMAC_SECRET || SESSION_SECRET)).update(data).digest('hex');
 }
 
 function setSessionCookie(res, payload) {
   const json = JSON.stringify({ ...payload, exp: Date.now() + 12 * 3600 * 1000 });
   const b64 = Buffer.from(json).toString('base64url');
-  const sig = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(b64).digest('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
   res.cookie('apex_sid', `${b64}.${sig}`, {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
@@ -146,7 +302,7 @@ function parseSession(req) {
   const raw = req.cookies?.apex_sid;
   if (!raw || !raw.includes('.')) return null;
   const [b64, sig] = raw.split('.');
-  const expected = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(b64).digest('base64url');
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
   if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
   try {
     const data = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
@@ -281,6 +437,10 @@ app.post('/api/v1/auth/signup', authLimiter, async (req, res) => {
       [username, fullName, email, hash, salt, isAdultConfirmed, marketingOptIn]
     );
     const u = rows[0];
+    if (u.email === ADMIN_EMAIL) {
+      await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [u.id]);
+      u.role = 'admin';
+    }
     setSessionCookie(res, { id: u.id, username: u.username, role: u.role });
     res.status(201).json({ user: u });
   } catch (err) {
@@ -326,6 +486,10 @@ app.post('/api/v1/auth/login', authLimiter, async (req, res) => {
   }
 
   await pool.query('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1', [user.id]);
+  if (user.email === ADMIN_EMAIL && user.role !== 'admin') {
+    await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [user.id]);
+    user.role = 'admin';
+  }
   setSessionCookie(res, { id: user.id, username: user.username, role: user.role });
 
   res.json({
@@ -793,12 +957,19 @@ app.patch('/api/v1/admin/settings', requireAdmin, async (req, res) => {
 /* --------------------------------------------------------------------------
    8. PRIVATE ADMIN PORTAL GATE (STEALTH 404 FOR UNAUTHORIZED USERS)
    -------------------------------------------------------------------------- */
+// The admin page is built into this file so it never depends on extra files being deployed.
+const ADMIN_HTML = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta name=\"robots\" content=\"noindex,nofollow\">\n<title>APEX Operations &amp; Consumer Analytics Console</title>\n<link rel=\"stylesheet\" href=\"/style.css\">\n<script defer src=\"admin.js\"></script>\n</head>\n<body>\n<div id=\"adminRoot\" style=\"max-width:1400px;margin:0 auto;padding:24px;display:grid;gap:18px\">\n  <header class=\"row\" style=\"border-bottom:1px solid var(--line);padding-bottom:14px\">\n    <div>\n      <span class=\"badge admin\">ISOLATED ADMIN CONSOLE</span>\n      <h1 style=\"font-size:22px;margin-top:6px\">APEX Consumer Analytics &amp; Risk Control</h1>\n    </div>\n    <div class=\"chips\">\n      <button type=\"button\" id=\"btnRefresh\">Refresh Data</button>\n      <button type=\"button\" class=\"danger\" id=\"btnLogout\">Secure Sign Out</button>\n    </div>\n  </header>\n  <main id=\"adminView\" style=\"display:grid;gap:16px\">\n    <p class=\"mut\">Loading consumer analytics\u2026</p>\n  </main>\n</div>\n</body>\n</html>\n";
+
 app.get(ADMIN_PATH, requireAdmin, (_req, res) => {
-  res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.html'));
+  res.type('html').send(ADMIN_HTML);
 });
 
-app.get(`${ADMIN_PATH}/admin.js`, requireAdmin, (_req, res) => {
-  res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.js'));
+// Unknown /api routes and unexpected errors always answer in JSON, never an HTML page
+app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found.' }));
+app.use((err, _req, res, _next) => {
+  console.error('SERVER ERROR:', err && err.message);
+  if (res.headersSent) return;
+  res.status(err.status || 500).json({ error: 'Internal server error.' });
 });
 
 // Local development fallback (Vercel serves public/ directly via CDN)
