@@ -9,6 +9,7 @@ import helmet from 'helmet';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
+import nodemailer from 'nodemailer';
 import pg from 'pg';
 import { z } from 'zod';
 
@@ -19,121 +20,12 @@ const scryptAsync = promisify(crypto.scrypt);
 
 const app = express();
 const ADMIN_PATH = process.env.ADMIN_ROUTE_PREFIX || '/ops-control-9x7k';
-// The account with this email automatically becomes the admin (on signup or login).
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'mr.nagel.domains@gmail.com').trim().toLowerCase();
 
 const pool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL || process.env.POSTGRES_URL,
+  connectionString: process.env.DATABASE_URL,
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
   max: 10
 });
-
-// Session secret: uses SESSION_SECRET if set, otherwise derives a stable private one from the database URL.
-const SESSION_SECRET = process.env.SESSION_SECRET ||
-  crypto.createHash('sha256').update('apex-session:' + (process.env.DATABASE_URL || process.env.POSTGRES_URL || '')).digest('hex');
-
-// Creates all tables automatically on first run (safe to repeat).
-const SCHEMA_SQL = `
-CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-
--- 1. USERS TABLE
-CREATE TABLE IF NOT EXISTS users (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  username VARCHAR(30) UNIQUE NOT NULL CHECK (username ~ '^[a-z0-9._]{3,30}$'),
-  full_name VARCHAR(80) NOT NULL,
-  email VARCHAR(255) UNIQUE NOT NULL,
-  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
-  role VARCHAR(16) NOT NULL DEFAULT 'consumer' CHECK (role IN ('consumer', 'admin')),
-  password_hash TEXT NOT NULL,
-  password_salt TEXT NOT NULL,
-  failed_login_attempts INT NOT NULL DEFAULT 0,
-  locked_until TIMESTAMPTZ,
-  wallet_balance_usd NUMERIC(14, 2) NOT NULL DEFAULT 0.00 CHECK (wallet_balance_usd >= 0),
-  is_adult_confirmed BOOLEAN NOT NULL DEFAULT TRUE CHECK (is_adult_confirmed = TRUE),
-  marketing_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 3. TRADES TABLE
-CREATE TABLE IF NOT EXISTS trades (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  asset_id VARCHAR(32) NOT NULL,
-  symbol VARCHAR(24) NOT NULL,
-  side VARCHAR(8) NOT NULL CHECK (side IN ('BUY', 'SELL')),
-  stake_usd NUMERIC(14, 2) NOT NULL CHECK (stake_usd >= 1.00),
-  entry_price NUMERIC(18, 6) NOT NULL CHECK (entry_price > 0),
-  close_price NUMERIC(18, 6),
-  pnl_usd NUMERIC(14, 2) DEFAULT 0.00,
-  payout_usd NUMERIC(14, 2) DEFAULT 0.00,
-  status VARCHAR(32) NOT NULL DEFAULT 'Pending Authorization'
-    CHECK (status IN ('Pending Authorization', 'Open', 'Closed', 'Rejected')),
-  authorized_by UUID REFERENCES users(id) ON DELETE SET NULL,
-  authorized_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  closed_at TIMESTAMPTZ
-);
-
--- 4. BOTS & HARVESTERS (30-Day Maturity Lock)
-CREATE TABLE IF NOT EXISTS yield_positions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  category VARCHAR(16) NOT NULL CHECK (category IN ('bot', 'harvester')),
-  plan_id VARCHAR(32) NOT NULL,
-  plan_name VARCHAR(64) NOT NULL,
-  cost_usd NUMERIC(14, 2) NOT NULL CHECK (cost_usd > 0),
-  return_usd NUMERIC(14, 2) NOT NULL CHECK (return_usd > 0),
-  status VARCHAR(16) NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Completed')),
-  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  matures_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
-  claimed_at TIMESTAMPTZ
-);
-
--- 5. WALLET LEDGER
-CREATE TABLE IF NOT EXISTS ledger_transactions (
-  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  tx_type VARCHAR(16) NOT NULL CHECK (tx_type IN ('deposit', 'withdraw')),
-  amount_usd NUMERIC(14, 2) NOT NULL CHECK (amount_usd > 0),
-  note TEXT NOT NULL,
-  status VARCHAR(48) NOT NULL
-    CHECK (status IN ('Pending Backend Confirmation', 'Backend Confirmed', 'Pending Admin Review', 'Released by Admin', 'Rejected')),
-  reviewed_by UUID REFERENCES users(id) ON DELETE SET NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 6. PLATFORM SETTINGS
-CREATE TABLE IF NOT EXISTS platform_settings (
-  id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-  auto_confirm_trades BOOLEAN NOT NULL DEFAULT FALSE,
-  min_deposit_usd NUMERIC(10, 2) NOT NULL DEFAULT 1.00,
-  max_deposit_usd NUMERIC(10, 2) NOT NULL DEFAULT 2500.00,
-  min_withdraw_usd NUMERIC(10, 2) NOT NULL DEFAULT 2.00,
-  withdraw_hold_hours INT NOT NULL DEFAULT 72,
-  maintenance_mode BOOLEAN NOT NULL DEFAULT FALSE,
-  updated_by UUID REFERENCES users(id) ON DELETE SET NULL,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-INSERT INTO platform_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
-
--- 7. IMMUTABLE AUDIT LOGS
-CREATE TABLE IF NOT EXISTS audit_logs (
-  id BIGSERIAL PRIMARY KEY,
-  actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  action VARCHAR(64) NOT NULL,
-  target_type VARCHAR(32) NOT NULL,
-  target_id TEXT NOT NULL,
-  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-  ip_address INET,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);`;
-let schemaReady = null;
-function ensureSchema() {
-  if (!schemaReady) schemaReady = pool.query(SCHEMA_SQL).catch(err => { schemaReady = null; throw err; });
-  return schemaReady;
-}
 
 /* --------------------------------------------------------------------------
    1. SERVER-ENFORCED BOT & HARVESTER CATALOG
@@ -155,19 +47,33 @@ const PLAN_CATALOG = {
 };
 
 /* --------------------------------------------------------------------------
+   2. EMAIL TRANSPORTER
+   -------------------------------------------------------------------------- */
+const mailTransporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST || 'smtp.gmail.com',
+  port: Number(process.env.SMTP_PORT || 465),
+  secure: process.env.SMTP_SECURE !== 'false',
+  auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+});
+
+async function sendEmailOtp(toEmail, code, purpose) {
+  const subjects = {
+    signup: 'APEX Trading Platform — Verify Your Email Address',
+    login: 'APEX Trading Platform — One-Time Login Code',
+    reset: 'APEX Trading Platform — Password Reset Code'
+  };
+  await mailTransporter.sendMail({
+    from: `"APEX Security" <${process.env.SMTP_USER}>`,
+    to: toEmail,
+    subject: subjects[purpose] || 'APEX Verification Code',
+    text: `Your APEX Trading Platform verification code is: ${code}\n\nThis code expires in 5 minutes.`
+  });
+}
+
+/* --------------------------------------------------------------------------
    3. SECURITY HEADERS, CORS & CSRF PROTECTION
    -------------------------------------------------------------------------- */
 app.set('trust proxy', 1);
-
-app.use(async (_req, res, next) => {
-  try { await ensureSchema(); next(); } catch (err) {
-    console.error('DB SETUP ERROR:', err.code, err.message);
-    const hint = err.code === 'ECONNREFUSED' || !(process.env.DATABASE_URL || process.env.POSTGRES_URL)
-      ? 'Database not connected: DATABASE_URL is missing in Vercel.'
-      : `Database error (${err.code || 'unknown'}): ${err.message}`;
-    res.status(503).json({ error: hint });
-  }
-});
 
 app.use(helmet({
   contentSecurityPolicy: {
@@ -185,34 +91,15 @@ app.use(helmet({
   hsts: { maxAge: 31536000, includeSubDomains: true, preload: true }
 }));
 
-// APP_ORIGIN can hold one or many origins, separated by commas.
-const ALLOWED_ORIGINS = (process.env.APP_ORIGIN || 'http://localhost:8080')
-  .split(',')
-  .map(s => s.trim().replace(/\/+$/, ''))
-  .filter(Boolean);
-
-// Allow listed origins, plus any request coming from the same host that serves the site
-// (this makes Vercel preview URLs and custom domains work without extra setup).
-function isAllowedOrigin(origin, req) {
-  if (!origin) return true;
-  const clean = origin.replace(/\/+$/, '');
-  if (ALLOWED_ORIGINS.includes(clean)) return true;
-  try {
-    const host = req.headers['x-forwarded-host'] || req.headers.host;
-    return new URL(origin).host === host;
-  } catch {
-    return false;
-  }
-}
-
-app.use(cors({ origin: ALLOWED_ORIGINS, credentials: true }));
+const ALLOWED_ORIGIN = process.env.APP_ORIGIN || 'http://localhost:8080';
+app.use(cors({ origin: ALLOWED_ORIGIN, credentials: true }));
 app.use(express.json({ limit: '32kb' }));
-app.use(cookieParser(SESSION_SECRET));
+app.use(cookieParser(process.env.SESSION_SECRET));
 
 app.use('/api/', (req, res, next) => {
   if (['POST', 'PATCH', 'DELETE'].includes(req.method)) {
     const origin = req.headers.origin;
-    if (!isAllowedOrigin(origin, req)) {
+    if (origin && origin !== ALLOWED_ORIGIN) {
       return res.status(403).json({ error: 'Cross-site request blocked.' });
     }
   }
@@ -220,6 +107,7 @@ app.use('/api/', (req, res, next) => {
 });
 
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 15, message: { error: 'Too many attempts. Try again in 15 minutes.' } });
+const otpLimiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 5, message: { error: 'Too many OTP requests. Wait 10 minutes.' } });
 app.use('/api/', rateLimit({ windowMs: 60 * 1000, max: 120 }));
 
 /* --------------------------------------------------------------------------
@@ -237,10 +125,14 @@ async function verifyPassword(password, salt, expectedHash) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+function signHmac(data) {
+  return crypto.createHmac('sha256', process.env.OTP_HMAC_SECRET).update(data).digest('hex');
+}
+
 function setSessionCookie(res, payload) {
   const json = JSON.stringify({ ...payload, exp: Date.now() + 12 * 3600 * 1000 });
   const b64 = Buffer.from(json).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
+  const sig = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(b64).digest('base64url');
   res.cookie('apex_sid', `${b64}.${sig}`, {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
@@ -254,7 +146,7 @@ function parseSession(req) {
   const raw = req.cookies?.apex_sid;
   if (!raw || !raw.includes('.')) return null;
   const [b64, sig] = raw.split('.');
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(b64).digest('base64url');
+  const expected = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(b64).digest('base64url');
   if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
   try {
     const data = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'));
@@ -291,20 +183,95 @@ async function auditLog(clientOrPool, actorId, action, targetType, targetId, met
 }
 
 /* --------------------------------------------------------------------------
-   5. AUTHENTICATION ROUTES
+   5. OTP & AUTHENTICATION ROUTES
    -------------------------------------------------------------------------- */
+app.post('/api/v1/otp/send', otpLimiter, async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().toLowerCase().email(),
+    purpose: z.enum(['signup', 'login', 'reset'])
+  }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid email address.' });
+
+  const { email, purpose } = parsed.data;
+  if (purpose === 'login' || purpose === 'reset') {
+    const exists = await pool.query('SELECT id FROM users WHERE email = $1', [email]);
+    if (!exists.rows[0]) return res.status(404).json({ error: 'No account registered with that email address.' });
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const codeHmac = signHmac(`${email}:${purpose}:${code}`);
+
+  await pool.query('DELETE FROM otp_challenges WHERE email = $1 AND purpose = $2', [email, purpose]);
+  await pool.query(
+    `INSERT INTO otp_challenges (email, purpose, code_hmac, expires_at)
+     VALUES ($1, $2, $3, NOW() + INTERVAL '5 minutes')`,
+    [email, purpose, codeHmac]
+  );
+
+  try {
+    await sendEmailOtp(email, code, purpose);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('SMTP Error:', err.message);
+    res.status(502).json({ error: 'Unable to send verification email.' });
+  }
+});
+
+app.post('/api/v1/otp/verify', authLimiter, async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().toLowerCase().email(),
+    purpose: z.enum(['signup', 'login', 'reset']),
+    code: z.string().regex(/^\d{6}$/)
+  }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Enter a valid 6-digit code.' });
+
+  const { email, purpose, code } = parsed.data;
+  const { rows } = await pool.query(
+    `SELECT id, code_hmac, attempts, expires_at FROM otp_challenges
+     WHERE email = $1 AND purpose = $2 ORDER BY created_at DESC LIMIT 1`,
+    [email, purpose]
+  );
+  const row = rows[0];
+  if (!row || new Date(row.expires_at) < new Date()) {
+    return res.status(400).json({ error: 'Code expired. Request a new one.' });
+  }
+  if (row.attempts >= 5) {
+    await pool.query('DELETE FROM otp_challenges WHERE id = $1', [row.id]);
+    return res.status(429).json({ error: 'Too many invalid attempts.' });
+  }
+
+  const expected = signHmac(`${email}:${purpose}:${code}`);
+  if (!crypto.timingSafeEqual(Buffer.from(row.code_hmac, 'hex'), Buffer.from(expected, 'hex'))) {
+    await pool.query('UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = $1', [row.id]);
+    return res.status(400).json({ error: 'Incorrect verification code.' });
+  }
+
+  const verifiedToken = crypto.randomBytes(24).toString('hex');
+  await pool.query('UPDATE otp_challenges SET verified_token = $1 WHERE id = $2', [verifiedToken, row.id]);
+  res.json({ ok: true, verifiedToken });
+});
+
 app.post('/api/v1/auth/signup', authLimiter, async (req, res) => {
   const parsed = z.object({
     fullName: z.string().trim().min(2).max(80),
     username: z.string().trim().toLowerCase().regex(/^[a-z0-9._]{3,30}$/),
     email: z.string().trim().toLowerCase().email(),
     password: z.string().min(8).max(128),
+    verifiedToken: z.string().length(48),
     isAdultConfirmed: z.literal(true),
     marketingOptIn: z.boolean().optional().default(false)
   }).strict().safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid registration details.' });
 
-  const { fullName, username, email, password, isAdultConfirmed, marketingOptIn } = parsed.data;
+  const { fullName, username, email, password, verifiedToken, isAdultConfirmed, marketingOptIn } = parsed.data;
+  const otpCheck = await pool.query(
+    `DELETE FROM otp_challenges
+     WHERE email = $1 AND purpose = 'signup' AND verified_token = $2 AND expires_at > NOW()
+     RETURNING id`,
+    [email, verifiedToken]
+  );
+  if (!otpCheck.rows[0]) return res.status(403).json({ error: 'Email verification required before signup.' });
+
   const { salt, hash } = await hashPassword(password);
   try {
     const { rows } = await pool.query(
@@ -314,15 +281,10 @@ app.post('/api/v1/auth/signup', authLimiter, async (req, res) => {
       [username, fullName, email, hash, salt, isAdultConfirmed, marketingOptIn]
     );
     const u = rows[0];
-    if (u.email === ADMIN_EMAIL) {
-      await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [u.id]);
-      u.role = 'admin';
-    }
     setSessionCookie(res, { id: u.id, username: u.username, role: u.role });
     res.status(201).json({ user: u });
   } catch (err) {
     if (err.code === '23505') return res.status(409).json({ error: 'Username or email is already registered.' });
-    console.error('SIGNUP ERROR:', err.code, err.message);
     res.status(500).json({ error: 'Registration failed.' });
   }
 });
@@ -364,10 +326,6 @@ app.post('/api/v1/auth/login', authLimiter, async (req, res) => {
   }
 
   await pool.query('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1', [user.id]);
-  if (user.email === ADMIN_EMAIL && user.role !== 'admin') {
-    await pool.query("UPDATE users SET role = 'admin' WHERE id = $1", [user.id]);
-    user.role = 'admin';
-  }
   setSessionCookie(res, { id: user.id, username: user.username, role: user.role });
 
   res.json({
@@ -376,30 +334,55 @@ app.post('/api/v1/auth/login', authLimiter, async (req, res) => {
   });
 });
 
-app.post('/api/v1/auth/change-password', authLimiter, async (req, res) => {
+app.post('/api/v1/auth/otp-login', authLimiter, async (req, res) => {
   const parsed = z.object({
-    identifier: z.string().trim().min(3).max(255),
-    currentPassword: z.string().min(1).max(128),
+    email: z.string().trim().toLowerCase().email(),
+    verifiedToken: z.string().length(48)
+  }).strict().safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid verification request.' });
+
+  const { email, verifiedToken } = parsed.data;
+  const otp = await pool.query(
+    `DELETE FROM otp_challenges WHERE email = $1 AND purpose = 'login' AND verified_token = $2 AND expires_at > NOW() RETURNING id`,
+    [email, verifiedToken]
+  );
+  if (!otp.rows[0]) return res.status(403).json({ error: 'Invalid or expired OTP token.' });
+
+  const { rows } = await pool.query('SELECT id, username, full_name, email, email_verified, role FROM users WHERE email = $1', [email]);
+  const user = rows[0];
+  if (!user) return res.status(404).json({ error: 'Account not found.' });
+
+  setSessionCookie(res, { id: user.id, username: user.username, role: user.role });
+  res.json({
+    user: { id: user.id, username: user.username, name: user.full_name, email: user.email, emailVerified: user.email_verified, role: user.role },
+    redirectTo: user.role === 'admin' ? ADMIN_PATH : '/'
+  });
+});
+
+app.post('/api/v1/auth/reset-password', authLimiter, async (req, res) => {
+  const parsed = z.object({
+    email: z.string().trim().toLowerCase().email(),
+    verifiedToken: z.string().length(48),
     newPassword: z.string().min(8).max(128)
   }).strict().safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: 'Enter your email/username, current password and a new password (min 8 characters).' });
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid password reset request.' });
 
-  const ident = parsed.data.identifier.toLowerCase().replace(/^@/, '');
+  const { email, verifiedToken, newPassword } = parsed.data;
+  const otp = await pool.query(
+    `DELETE FROM otp_challenges WHERE email = $1 AND purpose = 'reset' AND verified_token = $2 AND expires_at > NOW() RETURNING id`,
+    [email, verifiedToken]
+  );
+  if (!otp.rows[0]) return res.status(403).json({ error: 'Invalid or expired reset token.' });
+
+  const { salt, hash } = await hashPassword(newPassword);
   const { rows } = await pool.query(
-    'SELECT id, username, full_name, email, email_verified, role, password_hash, password_salt FROM users WHERE username = $1 OR email = $1 LIMIT 1',
-    [ident]
+    `UPDATE users SET password_hash = $1, password_salt = $2, failed_login_attempts = 0, locked_until = NULL, updated_at = NOW()
+     WHERE email = $3 RETURNING id, username, full_name, email, email_verified, role`,
+    [hash, salt, email]
   );
   const user = rows[0];
-  if (!user || !(await verifyPassword(parsed.data.currentPassword, user.password_salt, user.password_hash))) {
-    return res.status(401).json({ error: 'Email/username or current password is incorrect.' });
-  }
+  if (!user) return res.status(404).json({ error: 'Account not found.' });
 
-  const { salt, hash } = await hashPassword(parsed.data.newPassword);
-  await pool.query(
-    'UPDATE users SET password_hash = $1, password_salt = $2, failed_login_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE id = $3',
-    [hash, salt, user.id]
-  );
-  await auditLog(pool, user.id, 'PASSWORD_CHANGED', 'user', user.id, {}, req.ip);
   setSessionCookie(res, { id: user.id, username: user.username, role: user.role });
   res.json({
     user: { id: user.id, username: user.username, name: user.full_name, email: user.email, emailVerified: user.email_verified, role: user.role },
@@ -810,33 +793,12 @@ app.patch('/api/v1/admin/settings', requireAdmin, async (req, res) => {
 /* --------------------------------------------------------------------------
    8. PRIVATE ADMIN PORTAL GATE (STEALTH 404 FOR UNAUTHORIZED USERS)
    -------------------------------------------------------------------------- */
-function sendAdminFile(name, res) {
-  const candidates = [
-    path.join(ROOT_DIR, 'admin_portal', name),
-    path.join(process.cwd(), 'admin_portal', name),
-    path.join(__dirname, 'admin_portal', name),
-    path.join(ROOT_DIR, name),
-    path.join(process.cwd(), name)
-  ];
-  const found = candidates.find(p => fs.existsSync(p));
-  if (!found) {
-    console.error('ADMIN FILE NOT FOUND:', name, candidates);
-    return res.status(500).json({ error: `Admin file "${name}" not found on the server. Put it in a folder named admin_portal at the top of your repo.` });
-  }
-  res.sendFile(found);
-}
+app.get(ADMIN_PATH, requireAdmin, (_req, res) => {
+  res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.html'));
+});
 
-app.get(ADMIN_PATH, requireAdmin, (_req, res) => sendAdminFile('admin.html', res));
-app.get(`${ADMIN_PATH}/admin.js`, requireAdmin, (_req, res) => sendAdminFile('admin.js', res));
-
-// Any unknown /api route returns JSON instead of an HTML page
-app.use('/api/', (_req, res) => res.status(404).json({ error: 'Not found.' }));
-
-// Any unexpected server error returns JSON instead of an HTML page
-app.use((err, _req, res, _next) => {
-  console.error('SERVER ERROR:', err && err.message);
-  if (res.headersSent) return;
-  res.status(err.status || 500).json({ error: 'Internal server error.' });
+app.get(`${ADMIN_PATH}/admin.js`, requireAdmin, (_req, res) => {
+  res.sendFile(path.join(ROOT_DIR, 'admin_portal', 'admin.js'));
 });
 
 // Local development fallback (Vercel serves public/ directly via CDN)
